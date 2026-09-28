@@ -1,6 +1,6 @@
 const express = require("express")
 const router = express.Router()
-const { User } = require("../Models/user.models")
+const { User } = require("../Models/users.model")
 const AppError = require("../Utils/AppError")
 const isLoggedInUser = require("../Middlewares/auth.middleware")
 const { upload } = require("../Middlewares/multer.middleware")

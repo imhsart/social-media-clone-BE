@@ -1,4 +1,4 @@
-const { User } = require("../Models/user.models")
+const { User } = require("../Models/users.model")
 const AppError = require("../Utils/AppError")
 const jwt = require("jsonwebtoken")
 

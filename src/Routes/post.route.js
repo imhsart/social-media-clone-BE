@@ -4,11 +4,12 @@ const cloudinary = require("../Utils/Cloudinary")
 const isLoggedInUser = require("../Middlewares/auth.middleware")
 const { postMediaUpload } = require("../Middlewares/multer.middleware")
 const AppError = require("../Utils/AppError")
-const { Posts } = require("../Models/post.models")
-const { User } = require("../Models/user.models")
+const { Posts } = require("../Models/posts.model")
+const { User } = require("../Models/users.model")
 const streamifier = require("streamifier")
 const { getPagination, buildPage } = require("../Utils/Pagination")
 const mongoose = require("mongoose")
+const { Comments } = require("../Models/comments.model")
 
 
 const extractTags = (inputCaption) => {
@@ -234,7 +235,8 @@ router.delete("/delete/:postId", isLoggedInUser, async (req, res, next) => {
     if(!targetPost){
       return res.status(404).json({success: false, message: "Post not found."})
     }
-
+    await Comments.deleteMany({ postId })
+    await User.updateMany({ savedPosts: postId }, { $pull: { savedPosts: postId }})
     await Posts.deleteOne({ _id: postId })
 
     if(targetPost.media?.publicId){
@@ -358,7 +360,7 @@ router.get("/:postId/stats", isLoggedInUser, async (req, res, next) => {
     const isOwnPost = targetPost.authorId.equals(userId)
     const postStats = {
       likesCount: targetPost.likes.length,
-      // commentsCount: targetPost.comments.length, uncomment it when comments are added, and the logic will change too because it'll be a separate collection
+      commentsCount: targetPost.commentsCount,
       isLikedBySelf,
       isSavedBySelf,
       isOwnPost
@@ -528,9 +530,13 @@ router.get("/feed", isLoggedInUser, async (req, res, next) => {
     //when loading feed after the last post
     if(cursor){
       const [cursorData, cursorId] = cursor.split("_")
+      const parsedDate = new Date(cursorData)
+      if(isNaN(parsedDate) || !mongoose.Types.ObjectId.isValid(cursorId)){
+        throw new AppError("Invalid cursor.", 400)
+      }
       query.$or = [
-        { createdAt: { $lt: new Date(cursorData) }},
-        { createdAt: new Date(cursorData), _id: { $lt: cursorId }}
+        { createdAt: { $lt: parsedDate }},
+        { createdAt: parsedDate, _id: { $lt: cursorId }}
       ]
     }
 
@@ -554,7 +560,6 @@ router.get("/feed", isLoggedInUser, async (req, res, next) => {
         likesCount: likes.length,
         isLikedBySelf: likes.some(id => id.equals(userId)),
         isSavedBySelf: savedSet.has(p._id.toString()),
-        // commentsCount: comments.length
       }
     })
 

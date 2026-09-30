@@ -81,6 +81,7 @@ const userSchema = new mongoose.Schema({
   }
 }, {timestamps: true})
 
+userSchema.index({ username: "text", firstName: "text", lastName: "text"})
 
 const User = mongoose.model("user", userSchema)
 

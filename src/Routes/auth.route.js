@@ -337,23 +337,22 @@ router.get("/saved", isLoggedInUser, async (req, res, next) => {
 router.get("/search", isLoggedInUser, async (req, res, next) => {
   try{
     const { q } = req.query
-    if(!q || !q.trim()){
-      return res.status(200).json({success: true, data: []})
+    const searchTerm = q?.trim()
+    if(searchTerm){
+      return res.status(200).json({ success: true, data: [] })
     }
-    const searchTerm = q
     const avoidRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
-    const users = await User.find({
-      username: { $regex: avoidRegex(searchTerm), $options: "i" },
-      _id: { $ne: req.user._id }
-    })
-    .select("username firstName lastName displayPicture")
-    .limit(20)
-    .lean()
-
-    const followingSet = new Set(
-      (req.user.following || []).map(id => id.toString())
+    const users = await User.find(
+      { $text: { $search: searchTerm }, _id: { $ne: req.user._id }},
+      { score: { $meta: "textScore" }}
     )
+      .select("username firstName lastName displayPicture")
+      .sort({ score: { $meta: "textScore" }})
+      .limit(20)
+      .lean()
+    const currentUser = await User.findById(req.user._id).select("following").lean()
+    const followingSet = new Set((currentUser?.following || []).map(id => id.toString()))
 
     users.sort((a,b) => {
       const afollow = followingSet.has(a._id.toString()) ? 1 : 0
@@ -403,7 +402,6 @@ router.post("/:userId/follow", isLoggedInUser, async (req, res, next) => {
       success: true,
       message: "Now following."
     })
-
   }
   catch(error){
     next(error)
@@ -449,8 +447,6 @@ router.delete("/:userId/unfollow", isLoggedInUser, async (req, res, next) => {
     next(error)
   }
 })
-
-//after making test data, test follow unfollow and think about if to add session transaction thing for atomocity or not
 
 
 module.exports ={

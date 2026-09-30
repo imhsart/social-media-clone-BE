@@ -189,6 +189,128 @@ router.get("/:postId/:parentId/get-replies", isLoggedInUser, async (req, res, ne
 })
 
 
+//delete a comment/reply api
+router.delete("/:postId/delete/:commentId", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { postId, commentId } = req.params
+    const userId = req.user._id
+    
+    if(!mongoose.isValidObjectId(commentId)){
+      throw new AppError("Invalid comment ID.", 400)
+    }
+    const targetPost = await Posts.findById(postId)
+    if(!targetPost){
+      throw new AppError("Post not found.", 404)
+    }
+    const isPostAuthor = targetPost.authorId.equals(userId)
+
+    const filter = { _id: commentId, postId, isDeleted: false }
+    if(!isPostAuthor){
+      filter.authorId = userId
+    }
+    const targetComment = await Comments.findOneAndUpdate(
+      filter,
+      { $set: { isDeleted: true }}
+    ).select("postId parentComment")
+
+    if(!targetComment){
+      throw new AppError("Comment not found or unauthorized.", 404)
+    }
+    
+    await Posts.findByIdAndUpdate( targetComment.postId, { $inc: { commentsCount: -1 }})
+    if(targetComment.parentComment){
+      await Comments.findByIdAndUpdate( targetComment.parentComment, { $inc: { replyCount: -1 }})
+    }
+    
+    res.status(200).json({
+      success: true,
+      message: "Comment deleted."
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
+//like / unlike a comment api
+router.post("/:postId/like/:commentId", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { postId, commentId } = req.params
+    const userId = req.user._id
+    
+    if(!mongoose.isValidObjectId(commentId)){
+      throw new AppError("Invalid comment ID.", 400)
+    }
+    const targetPost = await Posts.findById(postId)
+    if(!targetPost){
+      throw new AppError("Post not found.", 404)
+    }
+
+    const comment = await Comments.findOne({ _id: commentId, postId, isDeleted: false }).select("likes")
+    if(!comment){
+      throw new AppError("Comment not found.", 404)
+    }
+
+    const alreadyLiked = comment.likes.some(id => id.equals(userId))
+    const update = alreadyLiked 
+    ? { $pull: { likes: userId }}
+    : { $addToSet: { likes: userId }}
+
+    const updated = await Comments.findByIdAndUpdate(commentId, update, { returnDocument: "after" }).select("likes")
+
+    res.status(200).json({
+      success: true,
+      message: alreadyLiked ? "Unliked comment." : "Liked comment.",
+      likesCount: updated.likes.length,
+      isLiked: !alreadyLiked
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
+//edit comments api
+router.patch("/:postId/edit/:commentId", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { postId, commentId } = req.params
+    const { message } = req.body
+    const userId = req.user._id
+
+    if(!mongoose.isValidObjectId(commentId)){
+      throw new AppError("Invalid comment ID.", 400)
+    }
+    if(!message?.trim()){
+      throw new AppError("Comment cannot be empty.", 400)
+    }
+    const targetPost = await Posts.findById(postId)
+    if(!targetPost){
+      throw new AppError("Post not found.", 404)
+    }
+
+    const updatedComment = await Comments.findOneAndUpdate(
+      { _id: commentId, postId, authorId: userId, isDeleted: false },
+      { $set: { message, isEdited: true }},
+      { returnDocument: "after", runValidators: true }
+    ).select("message isEdited updatedAt")
+
+    if(!updatedComment){
+      throw new AppError("Comment not found or unauthorized.", 404)
+    }
+    res.status(200).json({
+      success: true, 
+      message: "Comment updated",
+      data: updatedComment
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
 module.exports = {
   commentRouter: router
 }

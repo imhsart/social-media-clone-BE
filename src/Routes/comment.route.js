@@ -100,7 +100,7 @@ router.get("/:postId/get-comments", isLoggedInUser, async (req, res, next) => {
     const { items, hasMore } = buildPage(comments, limit, page)
 
     const result = items.map(c => ({
-      _id: c._d,
+      _id: c._id,
       message: c.isDeleted ? "This comment was deleted." : c.message,
       author: c.isDeleted || !c.authorId ? null: {
         _id: c.authorId._id,
@@ -115,6 +115,8 @@ router.get("/:postId/get-comments", isLoggedInUser, async (req, res, next) => {
       createdAt: c.createdAt
     }))
     res.status(200).json({
+      success: true,
+      message: "Comments retrieved",
       comments: result,
       page,
       hasMore
@@ -178,6 +180,8 @@ router.get("/:postId/:parentId/get-replies", isLoggedInUser, async (req, res, ne
     }))
       
     res.status(200).json({
+      success: true,
+      message: "Replies retrieved",
       replies: result,
       page,
       hasMore

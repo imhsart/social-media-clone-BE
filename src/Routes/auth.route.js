@@ -67,7 +67,7 @@ router.post("/send-otp" , async (req, res, next) => {
     
     await OTP.findOneAndUpdate(
       {email},
-      {otp: genOtp,expiredAt: new Date()},
+      {otp: genOtp,expiresAt: new Date()},
       {runValidators: true, upsert: true, returnDocument: "after"}
     )
     res.status(201).json({success: true})
@@ -234,6 +234,7 @@ router.get("/me", isLoggedInUser, async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: {
+        userId: user._id,
         firstName: user.firstName,
         lastName: user.lastName,
         email: user.email,
@@ -250,42 +251,6 @@ router.get("/me", isLoggedInUser, async (req, res, next) => {
         isProfileComplete: user.isProfileComplete,
         createdAt: user.createdAt
       }
-    })
-  }
-  catch(error){
-    next(error)
-  }
-})
-
-
-//get user data (not self) api
-router.get("/:userId", isLoggedInUser, async (req, res, next) => {
-  try{
-    const { userId } = req.params
-    const targetId = new mongoose.Types.ObjectId(userId)
-
-    const [result, postCount] = await Promise.all([
-      User.aggregate([
-        { $match: { _id: targetId }},
-        { $project: {
-          username: 1, firstName: 1, lastName: 1,
-          displayPicture: 1, bio: 1, isProfilePublic: 1,
-          followersCount: { $size: "$followers"},
-          followingCount: { $size: "$following"},
-          isFollowedByme: { $in: [req.user._id, { $ifNull: ["$followers", []] }] }        
-        }}
-      ]),
-      Posts.countDocuments({ authorId: targetId})
-    ])
-
-    const profile = result[0]
-    if(!profile){
-      throw new AppError("User not found.", 404)
-    }
-
-    res.status(200).json({
-      success: true,
-      data: { ...profile, postCount }
     })
   }
   catch(error){
@@ -338,10 +303,9 @@ router.get("/search", isLoggedInUser, async (req, res, next) => {
   try{
     const { q } = req.query
     const searchTerm = q?.trim()
-    if(searchTerm){
+    if(!searchTerm){
       return res.status(200).json({ success: true, data: [] })
     }
-    const avoidRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
     const users = await User.find(
       { $text: { $search: searchTerm }, _id: { $ne: req.user._id }},
@@ -363,6 +327,42 @@ router.get("/search", isLoggedInUser, async (req, res, next) => {
     res.status(200).json({
       success: true,
       data: users
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
+//get user data (not self) api
+router.get("/:userId", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { userId } = req.params
+    const targetId = new mongoose.Types.ObjectId(userId)
+
+    const [result, postCount] = await Promise.all([
+      User.aggregate([
+        { $match: { _id: targetId }},
+        { $project: {
+          username: 1, firstName: 1, lastName: 1,
+          displayPicture: 1, bio: 1, isProfilePublic: 1,
+          followersCount: { $size: "$followers"},
+          followingCount: { $size: "$following"},
+          isFollowedByMe: { $in: [req.user._id, { $ifNull: ["$followers", []] }] }        
+        }}
+      ]),
+      Posts.countDocuments({ authorId: targetId})
+    ])
+
+    const profile = result[0]
+    if(!profile){
+      throw new AppError("User not found.", 404)
+    }
+
+    res.status(200).json({
+      success: true,
+      data: { ...profile, postCount }
     })
   }
   catch(error){

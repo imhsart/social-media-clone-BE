@@ -40,6 +40,22 @@ router.param("postId" , (req, res, next, id) => {
   next()
 })
 
+//helper function for post stats 
+const withStats = (post, viewerId, savedSet) => {
+  const { likes = [], ...rest } = post
+  return {
+    ...rest,
+    likesCount: likes.length,
+    isLikedBySelf: likes.some(id => id.equals(viewerId)),
+    isSavedBySelf: savedSet.has(post._id.toString()),
+    isOwnPost: post.authorId?._id?.equals(viewerId) ?? false
+  }
+}
+
+const getSavedSet = async (viewerId) => {
+  const viewer = await User.findById(viewerId).select("savedPosts").lean()
+  return new Set((viewer?.savedPosts ?? []).map(String))
+}
 
 //create post api
 router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (req, res, next) => {
@@ -75,7 +91,7 @@ router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (re
       })
     }
     if(caption !== undefined && caption.trim().length > 250){
-        throw new AppError("Caption must not exceed 200 characters.", 400)
+        throw new AppError("Caption must not exceed 250 characters.", 400)
     }
 
     //removing duplicates from array of IDs 
@@ -113,11 +129,13 @@ router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (re
         resourceType: result.resource_type
       }
     }
-    const newPost = await Posts.create(updateObj)
+    const created = await Posts.create(updateObj)
+    const createdPost = await Posts.findById(created._id).populate("authorId", "username displayPicture").lean()
+
     res.status(201).json({
       success: true,
       message: "Post created successfully.",
-      data: newPost
+      data: withStats(createdPost, req.user._id, new Set())
     })
   }
   catch(error){
@@ -152,9 +170,9 @@ router.get("/users/:userId/get-posts", isLoggedInUser, async (req, res, next) =>
     }
 
     const isSelf = targetUser._id.equals(req.user._id)
-    const isFollower = await User.exists({ _id: req.user._id, following: targetUser._id })
+    const canView = targetUser.isProfilePublic || isSelf || await User.exists({ _id: req.user._id, following: targetUser._id })
 
-    if(!targetUser.isProfilePublic && !isSelf && !isFollower){
+    if(!canView){
       return res.status(403).json({
         success: false,
         message: "This account is private",
@@ -166,14 +184,16 @@ router.get("/users/:userId/get-posts", isLoggedInUser, async (req, res, next) =>
       .sort({createdAt: -1, _id: -1})
       .skip(skip)
       .limit(limit + 1)
+      .populate("authorId", "username displayPicture")
       .lean()
 
     const { items, hasMore } = buildPage(posts, limit, page)
+    const savedSet = await getSavedSet(req.user._id)
 
     res.status(200).json({
       success: true,
       message: "Fetched all posts successfully.",
-      data: items,
+      data: items.map(p => withStats(p, req.user._id, savedSet)),
       page, 
       hasMore
     })
@@ -206,15 +226,17 @@ router.get("/users/:userId/get-post/:postId", isLoggedInUser, async (req, res, n
     const targetPost = await Posts.findOne({
       _id: postId,
       authorId: userId
-    }).populate("authorId", "username displayPicture")
+    }).populate("authorId", "username displayPicture").lean()
 
     if(!targetPost){
       return res.status(404).json({success: false, message: "Post not found."})
     }
+    const savedSet = await getSavedSet(req.user._id)
+
     res.status(200).json({
       success: true,
       message: "Fetched post successfully.",
-      data: targetPost
+      data: withStats(targetPost, req.user._id, savedSet)
     })
   }
   catch(error){
@@ -264,47 +286,53 @@ router.delete("/delete/:postId", isLoggedInUser, async (req, res, next) => {
 router.patch("/edit/:postId", isLoggedInUser, async (req, res, next) => {
   try{
     const { postId } = req.params
-    const { caption, mentioned = [] } = req.body
+    const { caption, mentioned } = req.body
 
-    if(!Array.isArray(mentioned)) {
-      throw new AppError("Mentions must be an array.", 400)
-    }
     if(caption !== undefined && caption.trim().length > 250){
-      throw new AppError("Caption must not exceed 200 characters.", 400)
-    }
-
-    const uniqueMentionIds = [...new Set(mentioned)].filter(Boolean)
-
-    if(uniqueMentionIds.length){
-      const validCount = await User.countDocuments({
-        _id: { $in:uniqueMentionIds }
-      });
-      if(validCount !== uniqueMentionIds){
-        return res.status(400).json({success: false, message: "One or more mentioned users do not exist."})
-      }
+      throw new AppError("Caption must not exceed 250 characters.", 400)
     }
     const updateObj = {}
+
     if(caption !== undefined){
       updateObj.caption = caption
       updateObj.hashtags = caption ? extractTags(caption) : []
     }
-    updateObj.mentions = uniqueMentionIds
+    
+    if(mentioned !== undefined){ 
+      if(!Array.isArray(mentioned)) {
+        throw new AppError("Mentions must be an array.", 400)
+      }
+      
+      const uniqueMentionIds = [...new Set(mentioned)].filter(Boolean)      
+      
+      if(uniqueMentionIds.length){
+        const validCount = await User.countDocuments({
+          _id: { $in:uniqueMentionIds }
+        });
+
+        if(validCount !== uniqueMentionIds.length){
+          return res.status(400).json({success: false, message: "One or more mentioned users do not exist."})
+        }
+      }
+      updateObj.mentions = uniqueMentionIds
+    }
     updateObj.isEdited = true
 
     const updatedPost = await Posts.findOneAndUpdate(
       { _id: postId, authorId: req.user._id },
       { $set: updateObj },
       { returnDocument: "after", runValidators: true }
-    )
+    ).populate("authorId", "username displayPicture").lean()
 
     if(!updatedPost){
       throw new AppError("Post not found or you're not authorized to edit it.", 404)
     }
-
+    const savedSet = await getSavedSet(req.user._id)
+    
     res.status(200).json({
       success: true,
       message: "Post edited successfully.",
-      data: updatedPost
+      data: withStats(updatedPost, req.user._id, savedSet)
     })
   }
   catch(error){
@@ -337,40 +365,12 @@ router.post("/:postId/like", isLoggedInUser, async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: alreadyLiked ? "Post unliked." : "Post liked.",
-      data: updated.likes.length
+      data: {
+        likesCount: updated.likes.length,
+        isLikedBySelf: !alreadyLiked
+      }
     })
   } 
-  catch(error){
-    next(error)
-  }
-})
-
-
-//get a posts stats api
-router.get("/:postId/stats", isLoggedInUser, async (req, res, next) => {
-  try{
-    const { postId } = req.params
-    const userId = req.user._id
-    const targetPost = await Posts.findById(postId)
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
-    const isLikedBySelf = targetPost.likes.some(id => id.equals(userId))
-    const isSavedBySelf = Boolean(await User.exists({ _id: userId, savedPosts: postId }))
-    const isOwnPost = targetPost.authorId.equals(userId)
-    const postStats = {
-      likesCount: targetPost.likes.length,
-      commentsCount: targetPost.commentsCount,
-      isLikedBySelf,
-      isSavedBySelf,
-      isOwnPost
-    }
-    res.status(200).json({
-      success: true,
-      message: "Retrieved stats.",
-      data: postStats
-    })
-  }
   catch(error){
     next(error)
   }
@@ -399,7 +399,10 @@ router.post("/:postId/save", isLoggedInUser, async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: isAlreadySaved ? "Removed from saved." : "Post saved."
+      message: isAlreadySaved ? "Removed from saved." : "Post saved.",
+      data: {
+        isSavedBySelf: !isAlreadySaved
+      }
     })
   }
   catch(error){
@@ -553,15 +556,7 @@ router.get("/feed", isLoggedInUser, async (req, res, next) => {
     const nextCursor = hasMore && lastPost ? `${lastPost.createdAt.toISOString()}_${lastPost._id}` : null
 
     //adding stats for better frontend display
-    const updated = posts.map(p => {
-      const { likes, ...rest } = p
-      return {
-        ...rest,
-        likesCount: likes.length,
-        isLikedBySelf: likes.some(id => id.equals(userId)),
-        isSavedBySelf: savedSet.has(p._id.toString()),
-      }
-    })
+    const updated = posts.map(p => withStats(p, userId, savedSet))
 
     res.status(200).json({
       success: true,

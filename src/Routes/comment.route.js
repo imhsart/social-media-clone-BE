@@ -5,6 +5,7 @@ const isLoggedInUser = require("../Middlewares/auth.middleware")
 const { Comments } = require("../Models/comments.model")
 const { Posts } = require("../Models/posts.model")
 const { getPagination, buildPage } = require("../Utils/Pagination")
+const { loadViewablePost } = require("../Utils/LoadViewablePost")
 const mongoose = require("mongoose")
 
 
@@ -22,6 +23,27 @@ router.param("userId", (req, res, next, id) => {
   next()
 })
 
+//comment response shape helper
+const shapeComment = (c, viewerId) => ({
+  _id: c._id,
+  message: c.isDeleted ? "This comment was deleted." : c.message,
+  author: c.isDeleted || !c.authorId ? null : {
+    _id: c.authorId._id,
+    username: c.authorId.username,
+    displayPicture: c.authorId.displayPicture
+  },
+  likesCount: c.likes.length,
+  isLiked: c.likes.some(id => String(id) === viewerId),
+  replyCount: c.replyCount ?? 0,
+  replyTo: c.isDeleted || !c.replyTo ? null : {
+    _id: c.replyTo._id,
+    username: c.replyTo.username
+  },
+  isEdited: c.isEdited,
+  isDeleted: c.isDeleted,
+  createdAt: c.createdAt
+})
+
 router.post("/:postId/create", isLoggedInUser, async (req, res, next) => {
   try{
     const { comment, parentCommentId } = req.body
@@ -32,10 +54,7 @@ router.post("/:postId/create", isLoggedInUser, async (req, res, next) => {
     if(!message){
       throw new AppError("Comment cannot be empty.", 400)
     }
-    const targetPost = await Posts.findById(postId)
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    await loadViewablePost(postId, commentAuthor)
 
     let parentComment = null
     let replyTo = null
@@ -53,7 +72,7 @@ router.post("/:postId/create", isLoggedInUser, async (req, res, next) => {
       replyTo = target.authorId
     }
 
-    const newComment = await Comments.create({
+    const created = await Comments.create({
       message,
       authorId: commentAuthor,
       postId,
@@ -64,10 +83,14 @@ router.post("/:postId/create", isLoggedInUser, async (req, res, next) => {
     if(parentComment){
       await Comments.findByIdAndUpdate(parentComment, { $inc: { replyCount: 1 }})
     }
+    await created.populate([
+      { path: "authorId", select: "username displayPicture" },
+      { path: "replyTo", select: "username" }
+    ])
     res.status(201).json({
       success: true,
       message: "Comment created.",
-      data: newComment
+      data: shapeComment(created.toObject(), String(commentAuthor))
     })
   }
   catch(error){
@@ -83,10 +106,7 @@ router.get("/:postId/get-comments", isLoggedInUser, async (req, res, next) => {
     const { page, limit, skip } = getPagination(req, 10)
     const userId = String(req.user._id)
 
-    const targetPost = await Posts.findById(postId).select("_id")
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    await loadViewablePost(postId, req.user._id)
 
     //paginating, populating and selecting what to show for comments
     const comments = await Comments.find({ postId, parentComment: null })
@@ -99,21 +119,7 @@ router.get("/:postId/get-comments", isLoggedInUser, async (req, res, next) => {
 
     const { items, hasMore } = buildPage(comments, limit, page)
 
-    const result = items.map(c => ({
-      _id: c._id,
-      message: c.isDeleted ? "This comment was deleted." : c.message,
-      author: c.isDeleted || !c.authorId ? null: {
-        _id: c.authorId._id,
-        username: c.authorId.username,
-        displayPicture: c.authorId.displayPicture
-      },
-      likesCount: c.likes.length,
-      isLiked: c.likes.some(id => String(id) === userId),
-      replyCount: c.replyCount,
-      isEdited: c.isEdited,
-      isDeleted: c.isDeleted,
-      createdAt: c.createdAt
-    }))
+    const result = items.map(c => shapeComment(c, userId))
     res.status(200).json({
       success: true,
       message: "Comments retrieved",
@@ -139,10 +145,7 @@ router.get("/:postId/:parentId/get-replies", isLoggedInUser, async (req, res, ne
       throw new AppError("Invalid comment ID", 400)
     }
     
-    const targetPost = await Posts.findById(postId).select("_id")
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    await loadViewablePost(postId, req.user._id)
 
     const parent = await Comments.findOne({ _id: parentId, postId, parentComment: null }).select("_id")
     if(!parent){
@@ -160,24 +163,7 @@ router.get("/:postId/:parentId/get-replies", isLoggedInUser, async (req, res, ne
     
     const { items, hasMore } = buildPage(replies, limit, page)
 
-    const result = items.map(r => ({
-      _id: r._id,
-      message: r.isDeleted ? "This reply was deleted." : r.message,
-      author: r.isDeleted || !r.authorId ? null : {
-        _id: r.authorId._id,
-        username: r.authorId.username,
-        displayPicture: r.authorId.displayPicture
-      },
-      likesCount: r.likes.length,
-      isLiked: r.likes.some(id => String(id) === userId),
-      isDeleted: r.isDeleted,
-      isEdited: r.isEdited,
-      replyTo: r.isDeleted || !r.replyTo ? null : {
-        _id: r.replyTo._id,
-        username: r.replyTo.username
-      },
-      createdAt: r.createdAt
-    }))
+    const result = items.map(c => shapeComment(c, userId))
       
     res.status(200).json({
       success: true,
@@ -246,10 +232,7 @@ router.post("/:postId/like/:commentId", isLoggedInUser, async (req, res, next) =
     if(!mongoose.isValidObjectId(commentId)){
       throw new AppError("Invalid comment ID.", 400)
     }
-    const targetPost = await Posts.findById(postId)
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    await loadViewablePost(postId, userId)
 
     const comment = await Comments.findOne({ _id: commentId, postId, isDeleted: false }).select("likes")
     if(!comment){
@@ -280,13 +263,13 @@ router.post("/:postId/like/:commentId", isLoggedInUser, async (req, res, next) =
 router.patch("/:postId/edit/:commentId", isLoggedInUser, async (req, res, next) => {
   try{
     const { postId, commentId } = req.params
-    const { message } = req.body
+    const message = req.body.message?.trim()
     const userId = req.user._id
 
     if(!mongoose.isValidObjectId(commentId)){
       throw new AppError("Invalid comment ID.", 400)
     }
-    if(!message?.trim()){
+    if(!message){
       throw new AppError("Comment cannot be empty.", 400)
     }
     const targetPost = await Posts.findById(postId)

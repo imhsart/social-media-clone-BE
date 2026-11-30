@@ -9,6 +9,8 @@ const { User } = require("../Models/users.model")
 const streamifier = require("streamifier")
 const { getPagination, buildPage } = require("../Utils/Pagination")
 const mongoose = require("mongoose")
+const { canViewUser, loadViewablePost } = require("../Utils/LoadViewablePost")
+const { withStats, getSavedSet } = require("../Utils/PostHelpers")
 const { Comments } = require("../Models/comments.model")
 
 
@@ -39,23 +41,6 @@ router.param("postId" , (req, res, next, id) => {
   }
   next()
 })
-
-//helper function for post stats 
-const withStats = (post, viewerId, savedSet) => {
-  const { likes = [], ...rest } = post
-  return {
-    ...rest,
-    likesCount: likes.length,
-    isLikedBySelf: likes.some(id => id.equals(viewerId)),
-    isSavedBySelf: savedSet.has(post._id.toString()),
-    isOwnPost: post.authorId?._id?.equals(viewerId) ?? false
-  }
-}
-
-const getSavedSet = async (viewerId) => {
-  const viewer = await User.findById(viewerId).select("savedPosts").lean()
-  return new Set((viewer?.savedPosts ?? []).map(String))
-}
 
 //create post api
 router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (req, res, next) => {
@@ -99,6 +84,12 @@ router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (re
 
     //validating the user ids received
     if(uniqueMentionIds.length){
+      if(uniqueMentionIds.length > 10){
+        throw new AppError("You can mention at most 10 users.", 400)
+      }
+      if(!uniqueMentionIds.every(id => mongoose.isValidObjectId(id))){
+        throw new AppError("Invalid mention id.", 400)
+      }
       const validCount = await User.countDocuments({
         _id: { $in: uniqueMentionIds }
       });
@@ -286,7 +277,7 @@ router.delete("/delete/:postId", isLoggedInUser, async (req, res, next) => {
 router.patch("/edit/:postId", isLoggedInUser, async (req, res, next) => {
   try{
     const { postId } = req.params
-    const { caption, mentioned } = req.body
+    const { caption } = req.body
 
     if(caption !== undefined && caption.trim().length > 250){
       throw new AppError("Caption must not exceed 250 characters.", 400)
@@ -297,25 +288,7 @@ router.patch("/edit/:postId", isLoggedInUser, async (req, res, next) => {
       updateObj.caption = caption
       updateObj.hashtags = caption ? extractTags(caption) : []
     }
-    
-    if(mentioned !== undefined){ 
-      if(!Array.isArray(mentioned)) {
-        throw new AppError("Mentions must be an array.", 400)
-      }
-      
-      const uniqueMentionIds = [...new Set(mentioned)].filter(Boolean)      
-      
-      if(uniqueMentionIds.length){
-        const validCount = await User.countDocuments({
-          _id: { $in:uniqueMentionIds }
-        });
 
-        if(validCount !== uniqueMentionIds.length){
-          return res.status(400).json({success: false, message: "One or more mentioned users do not exist."})
-        }
-      }
-      updateObj.mentions = uniqueMentionIds
-    }
     updateObj.isEdited = true
 
     const updatedPost = await Posts.findOneAndUpdate(
@@ -346,10 +319,7 @@ router.post("/:postId/like", isLoggedInUser, async (req, res, next) => {
   try{
     const { postId } = req.params
     const userId = req.user._id
-    const targetPost = await Posts.findById(postId)
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    const targetPost = await loadViewablePost(postId, userId, "likes")
     const alreadyLiked = targetPost.likes.some(id => id.equals(userId))
 
     const likedPostUpdate = alreadyLiked 
@@ -382,10 +352,7 @@ router.post("/:postId/save", isLoggedInUser, async (req, res, next) => {
   try{
     const { postId } = req.params
     const userId = req.user._id
-    const targetPost = await Posts.findById(postId)
-    if(!targetPost){
-      throw new AppError("Post not found.", 404)
-    }
+    await loadViewablePost(postId, userId)
     const isAlreadySaved = Boolean(await User.exists({ _id: userId, savedPosts: postId }))
     const savedPostUpdate = isAlreadySaved
     ? { $pull : { savedPosts: postId }}
@@ -418,12 +385,16 @@ router.get("/liked-user/:postId", isLoggedInUser, async (req, res, next) => {
     const { page, limit, skip } = getPagination(req, 30)
 
     const targetPost = await Posts.findById(postId)
-      .select({ likes: { $slice: [skip, limit + 1] }})
+      .select({authorId: 1, likes: { $slice: [skip, limit + 1] }})
       .populate("likes", "username firstName lastName displayPicture")
       .lean()
 
     if(!targetPost){
       throw new AppError("Post not found.", 404)
+    }
+    const author = await User.findById(targetPost.authorId).select("isProfilePublic").lean()
+    if(!author || !(await canViewUser(req.user._id, author))){
+      return res.status(403).json({ success: false, message: "This account is private.", isPrivate: true })
     }
     const { items, hasMore } = buildPage(targetPost.likes, limit, page)
 

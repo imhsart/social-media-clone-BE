@@ -10,6 +10,7 @@ const AppError = require("../Utils/AppError")
 const bcrypt = require("bcrypt")
 const jwt = require("jsonwebtoken")
 const isLoggedInUser = require("../Middlewares/auth.middleware")
+const { withStats } = require("../Utils/PostHelpers")
 const { Posts } = require("../Models/posts.model")
 const { getPagination, buildPage } = require("../Utils/Pagination")
 const mongoose = require("mongoose")
@@ -22,6 +23,8 @@ router.param("userId" , (req, res, next, id) => {
   }
   next()
 })
+
+const escapeRegex = (s) => s.replace(/[.*+?^${}()[\]\\]/g, "\\$&")
 
 //send otp api
 router.post("/send-otp" , async (req, res, next) => {
@@ -263,10 +266,11 @@ router.get("/me", isLoggedInUser, async (req, res, next) => {
 router.get("/saved", isLoggedInUser, async (req, res, next) => {
   try{
     const { page, limit, skip } = getPagination(req, 20)
+    const myId = req.user._id
 
     const [result] = await User.aggregate([
-      { $match: { _id: req.user._id }},
-      {$project: {
+      { $match: { _id: myId }},
+      { $project: {
         savedPosts: { $slice: [{ $reverseArray: "$savedPosts" }, skip, limit + 1]}
       }}
     ])
@@ -276,18 +280,33 @@ router.get("/saved", isLoggedInUser, async (req, res, next) => {
     }
     const { items: pageOfIds, hasMore } = buildPage(result.savedPosts || [], limit, page)
 
-    const savedPosts = await Posts.find({ _id: { $in: pageOfIds }})
-      .select("media")
-      .lean()
-    
-    const postMap = new Map(savedPosts.map(p => [p._id.toString(), p]))
-    const orderedPosts = pageOfIds.map(id => postMap.get(id.toString()))
-      .filter(Boolean)
+    const [posts, me] = await Promise.all([
+      Posts.find({ _id: { $in: pageOfIds }})
+        .populate("authorId", "username displayPicture isProfilePublic")
+        .lean(),
+      User.findById(myId).select("following").lean()
+    ])
+
+    const followingSet = new Set((me?.following || []).map(String))
+    const postMap = new Map(posts.map(p => [p._id.toString(), p]))
+
+    const savedSet = new Set(pageOfIds.map(String))
+    const data = pageOfIds
+      .map(id => postMap.get(id.toString()))
+      .filter(p => p?.authorId && (
+        p.authorId.isProfilePublic
+        || p.authorId._id.equals(myId)
+        || followingSet.has(String(p.authorId._id))
+      ))
+      .map(p => {
+        const { isProfilePublic, ...author } = p.authorId
+        return withStats({ ...p, authorId: author }, myId, savedSet)
+      })
 
     res.status(200).json({
       success: true,
       message: "Showing saved posts.",
-      data: orderedPosts,
+      data,
       page,
       hasMore
     })
@@ -301,28 +320,26 @@ router.get("/saved", isLoggedInUser, async (req, res, next) => {
 //search users with username api
 router.get("/search", isLoggedInUser, async (req, res, next) => {
   try{
-    const { q } = req.query
-    const searchTerm = q?.trim()
+    const searchTerm = req.query.q?.trim().slice(0, 30)
     if(!searchTerm){
       return res.status(200).json({ success: true, data: [] })
     }
+    const prefix = new RegExp("^" + escapeRegex(searchTerm), "i")
 
-    const users = await User.find(
-      { $text: { $search: searchTerm }, _id: { $ne: req.user._id }},
-      { score: { $meta: "textScore" }}
-    )
-      .select("username firstName lastName displayPicture")
-      .sort({ score: { $meta: "textScore" }})
-      .limit(20)
-      .lean()
-    const currentUser = await User.findById(req.user._id).select("following").lean()
-    const followingSet = new Set((currentUser?.following || []).map(id => id.toString()))
+    const [users, currentUser] = await Promise.all([
+      User.find({
+        _id: { $ne: req.user._id },
+        isProfileComplete: true,
+        $or: [{ username: prefix }, { firstName: prefix }, { lastName: prefix }]
+      })
+        .select("username firstName lastName displayPicture")
+        .limit(20)
+        .lean(),
+      User.findById(req.user._id).select("following").lean()
+    ])
 
-    users.sort((a,b) => {
-      const afollow = followingSet.has(a._id.toString()) ? 1 : 0
-      const bfollow = followingSet.has(b._id.toString()) ? 1 : 0
-      return bfollow - afollow
-    })
+    const followingSet = new Set((currentUser?.following || []).map(String))
+    users.sort((a,b) => followingSet.has(String(b._id)) - followingSet.has(String(a._id)))
 
     res.status(200).json({
       success: true,
@@ -347,6 +364,7 @@ router.get("/:userId", isLoggedInUser, async (req, res, next) => {
         { $project: {
           username: 1, firstName: 1, lastName: 1,
           displayPicture: 1, bio: 1, isProfilePublic: 1,
+          createdAt: 1,
           followersCount: { $size: "$followers"},
           followingCount: { $size: "$following"},
           isFollowedByMe: { $in: [req.user._id, { $ifNull: ["$followers", []] }] }        

@@ -17,7 +17,7 @@ const postSchema = new mongoose.Schema({
   caption: {
     type: String,
     trim: true,
-    maxLength: [250, "Caption must not exceed 200 characters."]
+    maxLength: [250, "Caption must not exceed 250 characters."]
   },
   media: mediaSchema,
   authorId: {

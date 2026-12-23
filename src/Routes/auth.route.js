@@ -10,9 +10,10 @@ const AppError = require("../Utils/AppError")
 const bcrypt = require("bcrypt")
 const jwt = require("jsonwebtoken")
 const isLoggedInUser = require("../Middlewares/auth.middleware")
-const { withStats } = require("../Utils/PostHelpers")
+const { withStats, MENTION_POPULATE } = require("../Utils/PostHelpers")
 const { Posts } = require("../Models/posts.model")
 const { getPagination, buildPage } = require("../Utils/Pagination")
+const { addFollowState } = require("../Utils/UserHelpers")
 const mongoose = require("mongoose")
 
 
@@ -283,6 +284,7 @@ router.get("/saved", isLoggedInUser, async (req, res, next) => {
     const [posts, me] = await Promise.all([
       Posts.find({ _id: { $in: pageOfIds }})
         .populate("authorId", "username displayPicture isProfilePublic")
+        .populate(MENTION_POPULATE)
         .lean(),
       User.findById(myId).select("following").lean()
     ])
@@ -459,6 +461,84 @@ router.delete("/:userId/unfollow", isLoggedInUser, async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: "Unfollowed."
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
+//get followers of a user
+router.get("/:userId/followers", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { userId } = req.params
+    const { page, limit, skip } = getPagination(req, 20)
+
+    const targetUser = await User.findById(userId)
+      .select({ isProfilePublic: 1, followers: { $slice: [skip, limit + 1] }})
+      .populate("followers", "username firstName lastName displayPicture")
+      .lean()
+
+    if(!targetUser){
+      throw new AppError("User not found.", 404)
+    }
+
+    const isUserSelf = targetUser._id.equals(req.user._id)
+    const isPrivate = !targetUser.isProfilePublic
+    const isFollower = await User.exists({ _id: req.user._id, following: targetUser._id })
+
+    if(isPrivate && !isUserSelf && !isFollower){
+      return res.status(403).json({ success: false, message: "This account is private." })
+    }
+
+    const { items, hasMore } = buildPage(targetUser.followers, limit, page)
+    
+    res.status(200).json({
+      success: true,
+      message: "Showing followers.",
+      data: await addFollowState(items, req.user._id),
+      page, 
+      hasMore
+    })
+  }
+  catch(error){
+    next(error)
+  }
+})
+
+
+//get followings of a user
+router.get("/:userId/following", isLoggedInUser, async (req, res, next) => {
+  try{
+    const { userId } = req.params
+    const { page, limit, skip } = getPagination(req, 20)
+
+    const targetUser = await User.findById(userId)
+    .select({ isProfilePublic: 1, following: { $slice: [skip, limit + 1] }})
+    .populate("following", "username firstName lastName displayPicture")
+    .lean()
+
+    if(!targetUser){
+      throw new AppError("User not found.", 404)
+    }
+
+    const isUserSelf = targetUser._id.equals(req.user._id)
+    const isPrivate = !targetUser.isProfilePublic
+    const isFollowing = await User.exists({ _id: req.user._id, following: targetUser._id })
+
+    if(isPrivate && !isUserSelf && !isFollowing){
+      return res.status(403).json({ success: false, message: "This account is private." })
+    }
+
+    const { items, hasMore } = buildPage(targetUser.following, limit, page)
+
+    res.status(200).json({
+      success: true,
+      message: "Showing followings.",
+      data: await addFollowState(items, req.user._id),
+      page,
+      hasMore
     })
   }
   catch(error){

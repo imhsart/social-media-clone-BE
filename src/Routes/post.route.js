@@ -10,8 +10,9 @@ const streamifier = require("streamifier")
 const { getPagination, buildPage } = require("../Utils/Pagination")
 const mongoose = require("mongoose")
 const { canViewUser, loadViewablePost } = require("../Utils/LoadViewablePost")
-const { withStats, getSavedSet } = require("../Utils/PostHelpers")
+const { withStats, getSavedSet, MENTION_POPULATE } = require("../Utils/PostHelpers")
 const { Comments } = require("../Models/comments.model")
+const { addFollowState } = require("../Utils/UserHelpers")
 
 
 const extractTags = (inputCaption) => {
@@ -121,7 +122,10 @@ router.post("/create", isLoggedInUser, postMediaUpload.single("file"), async (re
       }
     }
     const created = await Posts.create(updateObj)
-    const createdPost = await Posts.findById(created._id).populate("authorId", "username displayPicture").lean()
+    const createdPost = await Posts.findById(created._id)
+      .populate("authorId", "username displayPicture")
+      .populate(MENTION_POPULATE)
+      .lean()
 
     res.status(201).json({
       success: true,
@@ -176,6 +180,7 @@ router.get("/users/:userId/get-posts", isLoggedInUser, async (req, res, next) =>
       .skip(skip)
       .limit(limit + 1)
       .populate("authorId", "username displayPicture")
+      .populate(MENTION_POPULATE)
       .lean()
 
     const { items, hasMore } = buildPage(posts, limit, page)
@@ -217,7 +222,9 @@ router.get("/users/:userId/get-post/:postId", isLoggedInUser, async (req, res, n
     const targetPost = await Posts.findOne({
       _id: postId,
       authorId: userId
-    }).populate("authorId", "username displayPicture").lean()
+    }).populate("authorId", "username displayPicture")
+      .populate(MENTION_POPULATE)
+      .lean()
 
     if(!targetPost){
       return res.status(404).json({success: false, message: "Post not found."})
@@ -279,23 +286,37 @@ router.patch("/edit/:postId", isLoggedInUser, async (req, res, next) => {
     const { postId } = req.params
     const { caption } = req.body
 
-    if(caption !== undefined && caption.trim().length > 250){
+    if(typeof caption !== "string"){
+      throw new AppError("Caption is required.", 400)
+    }
+    const trimmed = caption.trim()
+    if(trimmed.length > 250){
       throw new AppError("Caption must not exceed 250 characters.", 400)
     }
-    const updateObj = {}
+    const targetPost = await Posts.findOne({ _id: postId, authorId: req.user._id })
+      .select("media")
+      .lean()
 
-    if(caption !== undefined){
-      updateObj.caption = caption
-      updateObj.hashtags = caption ? extractTags(caption) : []
+    if(!targetPost){
+      throw new AppError("Post not found or you're not authorized to edit it.", 404)
     }
 
-    updateObj.isEdited = true
-
+    if(!trimmed && !targetPost.media?.url){
+      throw new AppError("A post without media needs a caption.", 400)
+    }
+    const updateObj = {
+      caption: trimmed,
+      hashtags: extractTags(caption),
+      isEdited: true
+    }
+    
     const updatedPost = await Posts.findOneAndUpdate(
       { _id: postId, authorId: req.user._id },
       { $set: updateObj },
       { returnDocument: "after", runValidators: true }
-    ).populate("authorId", "username displayPicture").lean()
+    ).populate("authorId", "username displayPicture")
+      .populate(MENTION_POPULATE)
+      .lean()
 
     if(!updatedPost){
       throw new AppError("Post not found or you're not authorized to edit it.", 404)
@@ -401,85 +422,7 @@ router.get("/liked-user/:postId", isLoggedInUser, async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: "Retrieved users",
-      data: items,
-      page,
-      hasMore
-    })
-  }
-  catch(error){
-    next(error)
-  }
-})
-
-
-//get followers of a user
-router.get("/:userId/followers", isLoggedInUser, async (req, res, next) => {
-  try{
-    const { userId } = req.params
-    const { page, limit, skip } = getPagination(req, 20)
-
-    const targetUser = await User.findById(userId)
-      .select({ isProfilePublic: 1, followers: { $slice: [skip, limit + 1] }})
-      .populate("followers", "username firstName lastName displayPicture")
-      .lean()
-
-    if(!targetUser){
-      throw new AppError("User not found.", 404)
-    }
-
-    const isUserSelf = targetUser._id.equals(req.user._id)
-    const isPrivate = !targetUser.isProfilePublic
-    const isFollower = await User.exists({ _id: req.user._id, following: targetUser._id })
-
-    if(isPrivate && !isUserSelf && !isFollower){
-      return res.status(403).json({ success: false, message: "This account is private." })
-    }
-
-    const { items, hasMore } = buildPage(targetUser.followers, limit, page)
-    
-    res.status(200).json({
-      success: true,
-      message: "Showing followers.",
-      data: items,
-      page, 
-      hasMore
-    })
-  }
-  catch(error){
-    next(error)
-  }
-})
-
-
-//get followings of a user
-router.get("/:userId/following", isLoggedInUser, async (req, res, next) => {
-  try{
-    const { userId } = req.params
-    const { page, limit, skip } = getPagination(req, 20)
-
-    const targetUser = await User.findById(userId)
-    .select({ isProfilePublic: 1, following: { $slice: [skip, limit + 1] }})
-    .populate("following", "username firstName lastName displayPicture")
-    .lean()
-
-    if(!targetUser){
-      throw new AppError("User not found.", 404)
-    }
-
-    const isUserSelf = targetUser._id.equals(req.user._id)
-    const isPrivate = !targetUser.isProfilePublic
-    const isFollowing = await User.exists({ _id: req.user._id, following: targetUser._id })
-
-    if(isPrivate && !isUserSelf && !isFollowing){
-      return res.status(403).json({ success: false, message: "This account is private." })
-    }
-
-    const { items, hasMore } = buildPage(targetUser.following, limit, page)
-
-    res.status(200).json({
-      success: true,
-      message: "Showing followings.",
-      data: items,
+      data: await addFollowState(items, req.user._id),
       page,
       hasMore
     })
@@ -517,7 +460,8 @@ router.get("/feed", isLoggedInUser, async (req, res, next) => {
     let posts = await Posts.find(query)
       .sort({ createdAt: -1, _id: -1})
       .limit(limit + 1)
-      .populate("authorId", "username firstName lastName displayPicture")
+      .populate("authorId", "username displayPicture")
+      .populate(MENTION_POPULATE)
       .lean()
 
     const hasMore = posts.length > limit

@@ -16,7 +16,10 @@ const getSavedSet = async (viewerId) => {
   return new Set((viewer?.savedPosts ?? []).map(String))
 }
 
+const MENTION_POPULATE = { path: "mentions", select: "username" }
+
 module.exports = {
   withStats,
-  getSavedSet
+  getSavedSet,
+  MENTION_POPULATE
 }
